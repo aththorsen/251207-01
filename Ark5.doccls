@@ -1,0 +1,391 @@
+﻿Option Explicit
+    ' *************************************************************************************************** '
+    '                                                                                                     '
+    '   Modul: Ark "Lastbibliotek" – styring af brugerinteraktion med arket                               '
+    '                                                                                                     '
+    '   Hovedfunktioner:                                                                                  '
+    '     1) Worksheet_BeforeDoubleClick                                                                  '
+    '        - Aktiveres ved dobbeltklik i arket.                                                         '
+    '        - Fortolker dobbeltklik i bestemte kolonner som "knapper":                                   '
+    '                                                                                                     '
+    '     2) Worksheet_Change                                                                             '
+    '        - Aktiveres ved enhver ændring i arket, men har kun en reel funktion, når udvalgte felter    '
+    '          ændres (Lasttype, vægte, Kilde, Tags).                                                     '
+    '          Når Lasttype-kolonnen ændres, opdateres talformaterne desuden også                         '
+    '          (COL_VAEGT_GINF og COL_VAEGT_GSUP), så de matcher den valgte lasttype.                     '
+    '        - Den konkrete logik ligger i helper-metoderne HandleDataChange_ResetControl                 '
+    '          og HandleDataChange_LasttypeFormats.                                                       '
+    '                                                                                                     '
+    '   Derudover er der en række hjælpe-funktioner i bunden af arket.                                    '
+    '                                                                                                     '
+    ' *************************************************************************************************** '
+                                                                                                                                                                      '
+
+'     1. hovedfunktion: Worksheet_BeforeDoubleClick
+Private Sub Worksheet_BeforeDoubleClick(ByVal target As Range, Cancel As Boolean)
+    ' *************************************************************************************************** '
+    '                                                                                                     '
+    '  Denne funktion aktiveres, når der dobbeltklikkes i arket "Lastbibliotek".                          '
+    '                                                                                                     '
+    '  Således er det denne funktion, der sikrer, at dobbeltklik-funktionen på symbolerne i arket virker. '
+    '                                                                                                     '
+    '  Dobbelklik i én af disse fire kolonner afstedkommmer følgende for den aktuelle række:              '
+    '    • Dobbeltklik i COL_KONTROL   ->   toggle flueben (kontrolstatus)                                '
+    '    • Dobbeltklik i COL_SLET      ->   start slette-flow (advarsel + kommentar + soft delete)        '
+    '    • Dobbeltklik i COL_REDIGER   ->   redigering eller fortryd sletning                             '
+    '    • Dobbeltklik i COL_HISTORIK  ->   vis historik for den valgte konstruktionsdel                  '
+    '                                                                                                     '
+    ' *************************************************************************************************** '
+
+    ' Fail-soft: ved fejl hoppes til EH uden at vise VBA-fejl til brugeren.
+    On Error GoTo EH
+
+    ' 1) Hent Lastbibliotek-tabellen
+    Dim lo As ListObject
+    Set lo = GetLastbibliotekTableOnThisSheet()
+    If lo Is Nothing Then Exit Sub
+
+    ' 2) Reager på dobbelklik
+    If Intersect(target, lo.DataBodyRange) Is Nothing Then Exit Sub
+
+    ' 3) Afgør hvilken "knapkolonne" der er ramt
+    ' Hvis dobbeltklik skete i COL_KONTROL
+    If IsInListColumn(lo, target, COL_KONTROL) Then
+        HandleControlDoubleClick lo, target
+        Cancel = True
+        Exit Sub
+    End If
+    
+    ' Hvis dobbeltklik skete i COL_SLET
+    If IsInListColumn(lo, target, COL_SLET) Then
+        HandleDeleteDoubleClick lo, target
+        Cancel = True
+        Exit Sub
+    End If
+
+    ' Hvis dobbeltklik skete i COL_REDIGER
+    If IsInListColumn(lo, target, COL_REDIGER) Then
+        HandleEditDoubleClick lo, target
+        Cancel = True
+        Exit Sub
+    End If
+
+    ' Hvis dobbeltklik skete i COL_HISTORIK
+    If IsInListColumn(lo, target, COL_HISTORIK) Then
+        HandleHistoryDoubleClick lo, target
+        Cancel = True
+        Exit Sub
+    End If
+
+    Exit Sub
+
+EH:
+    ' fail-soft
+End Sub
+
+'     2. hovedfunktion: Worksheet_Change
+Private Sub Worksheet_Change(ByVal target As Range)
+    
+    ' *************************************************************************************************** '
+    '                                                                                                     '
+    '   Denne funktion aktiveres, når der sker en ændring i "Lastbibliotek"-arket.                        '
+    '                                                                                                     '
+    '   Funktionen sikrer, at kontrolstatus og formatering automatisk holdes konsekvent.                  '
+    '                                                                                                     '
+    '   Funktionen fungerer som "controller" for ændringer i tabellen:                                    '
+    '                                                                                                     '
+    '   Ændringer i en rækkes celler medfører som følge af denne funktion, at:                            '
+    '     • Kontrolfeltet nulstilles (fluebenet fjernes).                                                 '
+    '     • Feltet for "kontrolleret af / stempel" ryddes.                                                '
+    '     • Status sættes til "mangler" (STATUS_MISSING).                                                 '
+    '     • Feltet "Senest ændret" opdateres med aktuelt tidsstempel.                                     '
+    '                                                                                                     '
+    '   Ændringer i kolonnen COL_LASTTYPE medfører desuden, at:                                           '
+    '     • Talformaterne for vægt-kolonnerne opdateres, så de matcher den valgte lasttype.               '
+    '                                                                                                     '
+    ' *************************************************************************************************** '
+    
+    ' Fail-soft: ved fejl hoppes til EH uden at vise VBA-fejl til brugeren.
+    On Error GoTo EH
+
+    ' 1) Hent Lastbibliotek-tabellen
+    Dim lo As ListObject
+    Set lo = GetLastbibliotekTableOnThisSheet()
+    If lo Is Nothing Then Exit Sub
+    If lo.DataBodyRange Is Nothing Then Exit Sub
+
+    ' 2) Afgør om ændringen rammer tabellen
+    If Intersect(target, lo.DataBodyRange) Is Nothing Then Exit Sub
+
+    ' 3) Håndtér ændringen i to logiske trin:
+    ' 3.1) Nulstil kontrol/status/tidsstempel, hvis ændringen rammer ét af de "kritiske" datafelter
+    '      (Den konkrete logik ligger i HandleDataChange_ResetControl.)
+    HandleDataChange_ResetControl lo, target
+
+    ' 3.2) Hvis "Lasttype" blev ændret, opdateres talformater, så de passer til den valgte lasttype (f.eks. kN/m² eller kN/m³).
+    HandleDataChange_LasttypeFormats lo, target
+
+SafeExit:
+    ' Fail-safe: sørg altid for at reaktivere Excel-events, uanset hvad der er sket ovenfor.
+    ' Dette forhindrer, at Application.EnableEvents ved en fejl efterlades som False.
+    On Error Resume Next
+    Application.EnableEvents = True
+    On Error GoTo 0
+    Exit Sub
+
+EH:
+    ' Fail-soft: ved fejl springes altid til SafeExit, så EnableEvents ender som True.
+    Resume SafeExit
+End Sub
+
+
+
+
+' =====================================================================================================
+'                                   Herunder findes helper-funktionerne
+' =====================================================================================================
+
+
+
+
+Private Function GetLastbibliotekTableOnThisSheet() As ListObject
+    ' Returnerer Lastbibliotek-tabellen (eller Nothing hvis ikke fundet i dette ark)
+    Dim lo As ListObject
+    On Error Resume Next
+    Set lo = Me.ListObjects(TABLE_LASTBIBLIOTEK)
+    On Error GoTo 0
+    Set GetLastbibliotekTableOnThisSheet = lo
+End Function
+
+Private Function IsInListColumn(ByVal lo As ListObject, ByVal target As Range, ByVal header As String) As Boolean
+    ' Returnerer True, hvis target-cellen ligger i den kolonne i lo, der matcher header-konstanten.
+    ' Returnerer False, Hvis kolonnen ikke findes (GetColIndex = 0).
+    Dim ix As Long
+    ix = GetColIndex(lo, header)
+    If ix = 0 Then Exit Function
+    IsInListColumn = (target.Column = lo.Range.Columns(ix).Column)
+End Function
+
+Private Function GetRowFromTarget(ByVal lo As ListObject, ByVal target As Range) As ListRow
+    ' Wrapper om RowFromTarget, så alle opslag af ListRow fra target går gennem ét sted.
+    Set GetRowFromTarget = RowFromTarget(lo, target)
+End Function
+
+' ====================================================================
+'                DoubleClick-handlere for hver "knap"
+' ====================================================================
+
+Private Sub HandleControlDoubleClick(ByVal lo As ListObject, ByVal target As Range)
+    ' Håndterer dobbeltklik i kontrol-kolonnen (COL_KONTROL) for den aktuelle celle.
+    ' Selve toggle-logikken (flueben/ingen flueben) ligger i ToggleControl.
+    ToggleControl target
+End Sub
+
+Private Sub HandleDeleteDoubleClick(ByVal lo As ListObject, ByVal target As Range)
+    ' Håndterer dobbeltklik i slet-kolonnen (COL_SLET) for den valgte række:
+    '   1) Afviser, hvis rækken allerede er markeret til sletning.
+    '   2) Ellers køres et slette-flow med advarsel + kommentar.
+    '   3) Ved endelig bekræftelse kaldes SoftDeleteRow med nøgle og kommentar.
+    
+    Dim lr As ListRow
+    Set lr = GetRowFromTarget(lo, target)
+    If lr Is Nothing Then Exit Sub
+
+    Dim key As String
+    key = NzCell(lr, COL_KONSTRUKTIONSDEL)
+    If Len(key) = 0 Then key = "(uden navn)"
+
+    Dim st As String
+    st = NzCell(lr, COL_STATUS)
+
+    ' Hvis rækken allerede er markeret "anmodet slettet", informeres brugeren og vi stopper her.
+    If StrComp(st, STATUS_DELETE_REQUESTED, vbTextCompare) = 0 Then
+        MsgBox _
+            "Rækken '" & key & "' er allerede anmodet slettet." & vbNewLine & vbNewLine & _
+            "Sletningen kan fortrydes ved anvendelse af rediger-knappen.", _
+            vbInformation
+        Exit Sub
+    End If
+
+    ' 1) Advarsel -> 2) Kommentar -> SoftDeleteRow (hvis brugeren bekræfter)
+    Dim delProceed As Boolean
+    Dim delComment As String
+    If ConfirmAndGetDeleteComment(delProceed, delComment) Then
+        If delProceed Then
+            SoftDeleteRow key, delComment
+        End If
+    End If
+End Sub
+
+Private Sub HandleEditDoubleClick(ByVal lo As ListObject, ByVal target As Range)
+    ' Håndterer dobbeltklik i rediger-kolonnen (COL_REDIGER) for den valgte række:
+    '   - Hvis rækken er markeret til sletning: tilbyd at fortryde sletningen.
+    '   - Ellers: åbn redigeringsformular for den pågældende konstruktionsdel.
+    Dim lr As ListRow
+    Set lr = GetRowFromTarget(lo, target)
+    If lr Is Nothing Then Exit Sub
+
+    Dim key As String
+    key = NzCell(lr, COL_KONSTRUKTIONSDEL)
+    If Len(key) = 0 Then
+        MsgBox "Kan ikke redigere en række uden 'Konstruktionsdel'.", vbExclamation
+        Exit Sub
+    End If
+
+    Dim st As String
+    st = NzCell(lr, COL_STATUS)
+
+    If StrComp(st, STATUS_DELETE_REQUESTED, vbTextCompare) = 0 Then
+        ' Rækken er markeret til sletning -> spørg om sletning skal fortrydes.
+        Dim w As frmDeleteWarn
+        Set w = New frmDeleteWarn
+        w.Configure _
+            "Denne række anmodes slettet." & vbCrLf & vbCrLf & _
+            "Vil du afvise sletningen af denne række?", _
+            "Afvis sletning (fortryd)", _
+            "Nej, behold anmodning", _
+            "Ja, fortryd sletning"
+        w.Show
+        If w.Proceed Then
+            UndoSoftDeleteRow key, "Fortryd sletning via rediger-knap"
+        End If
+    Else
+        ' Normal redigering af konstruktionsdelen via redigeringsformular.
+        Dim f As frmKonstrDelEdit
+        Set f = New frmKonstrDelEdit
+        f.InitForKey key
+        f.Show
+    End If
+End Sub
+
+Private Sub HandleHistoryDoubleClick(ByVal lo As ListObject, ByVal target As Range)
+    ' Håndterer dobbeltklik i historik-kolonnen (COL_HISTORIK) for den valgte række:
+    '   - Hvis Konstruktionsdel mangler: vis en fejlbesked.
+    '   - Ellers: vis historik for den pågældende nøgle i separat visning.
+    Dim lr As ListRow
+    Set lr = GetRowFromTarget(lo, target)
+    If lr Is Nothing Then Exit Sub
+
+    Dim key As String
+    key = NzCell(lr, COL_KONSTRUKTIONSDEL)
+
+    If Len(key) = 0 Then
+        MsgBox "Rækken mangler 'Konstruktionsdel' og kan ikke vises i historik.", vbExclamation
+    Else
+        ShowRowHistoryForKey key
+    End If
+End Sub
+
+'==================================
+'  Change-handlere (dataændringer)
+'==================================
+
+Private Sub HandleDataChange_ResetControl(ByVal lo As ListObject, ByVal target As Range)
+    ' Håndterer nulstilling af kontrol/status/tidsstempel ved ændringer i "kritiske" datafelter.
+    ' Hvis target rammer én af de overvågede kolonner (Lasttype, vægte, Kilde, Tags), så:
+    '   - fjernes fluebenet i kontrol-kolonnen,
+    '   - feltet "Kontrolleret" ryddes,
+    '   - status sættes til STATUS_MISSING,
+    '   - "Senest ændret" opdateres med aktuelt tidspunkt.
+    Dim watched As Variant
+    watched = Array(COL_LASTTYPE, COL_VAEGT_GINF, COL_VAEGT_GSUP, COL_KILDE, COL_TAGS)
+
+    Dim lc As ListColumn
+    Dim rngCol As Range
+    Dim hit As Boolean
+    Dim i As Long
+
+    ' Undersøg om Target overlapper én af de overvågede kolonner.
+    For i = LBound(watched) To UBound(watched)
+        Set lc = GetListColumnByHeader(lo, CStr(watched(i)))
+        If Not lc Is Nothing Then
+            If Not lc.DataBodyRange Is Nothing Then
+                Set rngCol = lc.DataBodyRange
+                If Not Intersect(target, rngCol) Is Nothing Then
+                    hit = True
+                    Exit For
+                End If
+            End If
+        End If
+    Next i
+    ' Hvis ingen relevante kolonner er ramt, gøres intet.
+    If Not hit Then Exit Sub
+
+    ' Deaktiver events for at undgå rekursive Worksheet_Change-kald.
+    Application.EnableEvents = False
+
+    Dim lr As ListRow
+    ' Brug første celle i Target for robusthed ved multi-area/indsæt.
+    Set lr = GetRowFromTarget(lo, target.Cells(1))
+    If Not lr Is Nothing Then
+        lr.Range.Cells(1, GetColIndex(lo, COL_KONTROL)).Value = SymbolUnchecked()
+        lr.Range.Cells(1, GetColIndex(lo, COL_KONTROLLERET)).Value = ""
+        lr.Range.Cells(1, GetColIndex(lo, COL_STATUS)).Value = STATUS_MISSING
+        lr.Range.Cells(1, GetColIndex(lo, COL_SENEST_AENDRET)).Value = FormatStamp(Now)
+    End If
+    
+    ' Genaktiver events, når opdateringen er gennemført.
+    Application.EnableEvents = True
+End Sub
+
+Private Sub HandleDataChange_LasttypeFormats(ByVal lo As ListObject, ByVal target As Range)
+    ' Håndterer opdatering af talformater, når "Lasttype"-kolonnen ændres.
+    ' Hvis Target overlapper COL_LASTTYPE, kaldes ApplyNumberFormatsByLasttype,
+    ' som sætter passende NumberFormat i vægt-kolonnerne (COL_VAEGT_GINF/COL_VAEGT_GSUP).
+    
+    Dim lc As ListColumn
+    Set lc = GetListColumnByHeader(lo, COL_LASTTYPE)
+    If lc Is Nothing Then Exit Sub
+    If lc.DataBodyRange Is Nothing Then Exit Sub
+
+    If Intersect(target, lc.DataBodyRange) Is Nothing Then Exit Sub
+    
+    ' Deaktiver events under formatering for at undgå rekursive Worksheet_Change-kald.
+    Application.EnableEvents = False
+    modUIStyle.ApplyNumberFormatsByLasttype lo, COL_LASTTYPE, COL_VAEGT_GINF, COL_VAEGT_GSUP
+    Application.EnableEvents = True
+End Sub
+
+'===================================
+'  Eksisterende helper-funktioner
+'===================================
+
+Private Function ConfirmAndGetDeleteComment(ByRef proceedOut As Boolean, ByRef commentOut As String) As Boolean
+    ' Viser et todelt slette-flow:
+    '   1) Advarselsdialog (frmDeleteWarn) hvor brugeren bekræfter, at sletning ønskes.
+    '   2) Bekræftelses-/kommentardialog (frmDeleteConfirm), hvor en slettekommentar kan angives.
+    '
+    ' Resultat:
+    '   - proceedOut = True, hvis brugeren gennemfører sletningen.
+    '   - commentOut = evt. angivet kommentar.
+    '   - Funktionen returnerer True, hvis flowet blev gennemført uden tekniske fejl
+    '     (selv hvis brugeren vælger at afbryde).
+
+    proceedOut = False: commentOut = ""
+
+    Dim w As frmDeleteWarn
+    Set w = New frmDeleteWarn
+    w.Configure _
+        "Du er ved at slette rækken." & vbCrLf & vbCrLf & _
+        "Ønsker du at fortsætte?", _
+        "Bekræft sletning", _
+        "Nej, Afbryd", _
+        "Ja, fortsæt sletning"
+    w.Show
+    If Not w.Proceed Then
+        ConfirmAndGetDeleteComment = True
+        Exit Function
+    End If
+
+    Dim c As frmDeleteConfirm
+    Set c = New frmDeleteConfirm
+    c.Show
+    If Not c.Proceed Then
+        ConfirmAndGetDeleteComment = True
+        Exit Function
+    End If
+
+    commentOut = c.comment
+    proceedOut = True
+    ConfirmAndGetDeleteComment = True
+End Function
